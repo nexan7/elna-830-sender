@@ -1,0 +1,62 @@
+name: Build macOS PKG & App
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+
+    steps:
+      - name: Preuzmi fajlove
+        uses: actions/checkout@v4
+
+      - name: Postavi Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instaliraj libusb i Python pakete
+        run: |
+          brew list libusb >/dev/null 2>&1 || brew install libusb
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade pyusb PySide6-Essentials pyinstaller
+
+      - name: Napravi Elna 830 Sender.app
+        run: |
+          python build_mac_app.py --output-dir build_out --no-open --skip-venv
+
+      - name: Zapakuj .pkg instaler i .zip arhivu
+        run: |
+          mkdir -p release
+          APP_PATH="build_out/Elna 830 Sender.app"
+
+          pkgbuild --analyze --root build_out component.plist
+          python - <<'PY'
+          import pathlib, plistlib
+          p = pathlib.Path("component.plist")
+          items = plistlib.loads(p.read_bytes())
+          for item in items:
+              if isinstance(item, dict) and "BundleIsRelocatable" in item:
+                  item["BundleIsRelocatable"] = False
+          p.write_bytes(plistlib.dumps(items))
+          PY
+
+          pkgbuild \
+            --root build_out \
+            --component-plist component.plist \
+            --install-location /Applications \
+            --identifier rs.obas.elna830sender.pkg \
+            --version 2.1.0 \
+            "release/Elna-830-Sender-2.1.0.pkg"
+
+          ditto -c -k --keepParent "$APP_PATH" "release/Elna-830-Sender-2.1.0-macOS-app.zip"
+          ls -lh release/
+
+      - name: Sačuvaj gotov .pkg i .app.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Elna-830-Sender-macOS
+          path: release/*
