@@ -1,0 +1,125 @@
+name: Build macOS PKG & App
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner na GitHub Actions"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
+
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+    steps:
+      - name: Preuzmi fajlove iz repozitorijuma
+        uses: actions/checkout@v4
+
+      - name: Postavi Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pronadji Elna 830 Studio fajlove
+        id: find_app
+        run: |
+          BUILD_SCRIPT="$(find . -maxdepth 3 -name 'build_mac_app.py' -not -path './.git/*' | head -n 1)"
+          if [ -z "$BUILD_SCRIPT" ]; then
+            echo "GRESKA: build_mac_app.py nije pronadjen u repozitorijumu."
+            find . -maxdepth 3 -not -path './.git/*'
+            exit 1
+          fi
+          APP_DIR="$(cd "$(dirname "$BUILD_SCRIPT")" && pwd)"
+          echo "Koristim folder: $APP_DIR"
+          ls -la "$APP_DIR"
+          for f in elna_studio.py jef_codec.py elna_protocol.py build_mac_app.py app_icon.icns app_icon.png; do
+            if [ ! -f "$APP_DIR/$f" ]; then
+              echo "GRESKA: Nedostaje fajl $f u $APP_DIR"
+              exit 1
+            fi
+          done
+          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Proveri sintaksu Python fajlova
+        env:
+          APP_DIR: ${{ steps.find_app.outputs.app_dir }}
+        run: |
+          python -m py_compile \
+            "$APP_DIR/elna_studio.py" \
+            "$APP_DIR/jef_codec.py" \
+            "$APP_DIR/elna_protocol.py" \
+            "$APP_DIR/build_mac_app.py"
+
+      - name: Instaliraj libusb i Python pakete
+        run: |
+          brew list libusb >/dev/null 2>&1 || brew install libusb
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir --prefer-binary --upgrade pyusb PySide6-Essentials pyinstaller
+
+      - name: Napravi Elna 830 Sender.app (v4.0)
+        env:
+          APP_DIR: ${{ steps.find_app.outputs.app_dir }}
+        run: |
+          python "$APP_DIR/build_mac_app.py" \
+            --output-dir "$GITHUB_WORKSPACE/build_out" \
+            --no-open \
+            --skip-venv
+          ls -la "$GITHUB_WORKSPACE/build_out"
+
+      - name: Zapakuj .pkg instaler i .app.zip
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          APP_PATH="$GITHUB_WORKSPACE/build_out/Elna 830 Sender.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "GRESKA: Nije pronadjen $APP_PATH"
+            ls -la "$GITHUB_WORKSPACE/build_out"
+            exit 1
+          fi
+
+          pkgbuild --analyze --root "$GITHUB_WORKSPACE/build_out" "$GITHUB_WORKSPACE/component.plist"
+          python - <<'PY'
+          import os, pathlib, plistlib
+          p = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "component.plist"
+          items = plistlib.loads(p.read_bytes())
+          for item in items:
+              if isinstance(item, dict) and "BundleIsRelocatable" in item:
+                  item["BundleIsRelocatable"] = False
+          p.write_bytes(plistlib.dumps(items))
+          PY
+
+          pkgbuild \
+            --root "$GITHUB_WORKSPACE/build_out" \
+            --component-plist "$GITHUB_WORKSPACE/component.plist" \
+            --install-location /Applications \
+            --identifier rs.obas.elna830sender.pkg \
+            --version 4.0.0 \
+            "$GITHUB_WORKSPACE/release/Elna-830-Studio-4.0.0.pkg"
+
+          ditto -c -k --keepParent "$APP_PATH" "$GITHUB_WORKSPACE/release/Elna-830-Studio-4.0.0-macOS-app.zip"
+          ls -lh "$GITHUB_WORKSPACE/release/"
+
+      - name: Sacuvaj gotov .pkg i .app.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Elna-830-Studio-4.0.0-macOS
+          path: release/*
+          if-no-files-found: error
