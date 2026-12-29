@@ -304,7 +304,11 @@ def _poll_ready(
     on_progress: ProgressCallback = None,
     stage: str = "poll",
     pct: int = 50,
+    initial_delay_s: float = 0.25,
+    poll_interval_s: float = 0.25,
 ) -> bytes:
+    if initial_delay_s > 0:
+        time.sleep(initial_delay_s)
     deadline = time.monotonic() + timeout_s
     polls = 0
     while time.monotonic() < deadline:
@@ -313,10 +317,17 @@ def _poll_ready(
         if resp[0] == 0x01:
             return resp
         if resp[0] in (0x00, 0x02):
-            if on_progress and polls % 3 == 1:
+            if on_progress and polls % 2 == 1:
                 on_progress(stage, pct, "Mašina upisuje podatke...")
-            time.sleep(0.05)
+            time.sleep(poll_interval_s)
             continue
+        if resp[0] == 0x66:
+            raise RuntimeError(
+                f"Mašina je vratila kod 0x66 ({resp.hex(' ')}). "
+                "Taj kod nije viđen u malom Windows snimku; kod većih fajlova (~50 KB+) obično "
+                "znači zauzetu/punu memoriju ili drugačiji način slanja većeg fajla. "
+                "Ugasi/upali mašinu, proveri slobodnu memoriju ili probaj manji fajl."
+            )
         raise RuntimeError(f"Neočekivan status mašine tokom čekanja: {resp.hex(' ')}")
     raise TimeoutError("Mašina nije potvrdila spremnost u predviđenom roku.")
 
@@ -356,37 +367,65 @@ def _run_transfer(
     _ctrl(dev, 0x02, 0x0003, 0x0000, "PREP_3", log, on_log)
     _ctrl(dev, 0x02, 0x0004, 0x0000, "PREP_4", log, on_log)
 
-    emit("open", 25, f"Otvaram {remote_path}...")
-    resp = _ctrl(dev, 0x09, 0x0001, len(path_bytes), "OPEN", log, on_log)
-    _check_ack(resp, "OPEN", 0x01)
-    _bulk_out(dev, padded_path, "OPEN_PATH", log, on_log)
-    _poll_ready(dev, timeout_s=30.0, log=log, on_log=on_log, on_progress=on_progress, stage="open", pct=32)
+    is_dry = isinstance(dev, _DryRunDevice)
+    poll_d = 0.01 if is_dry else 0.25
+    poll_i = 0.02 if is_dry else 0.25
+    session_opened = False
 
-    emit("write", 40, f"Šaljem fajl ({size:,} B)...")
-    resp = _ctrl(dev, 0x0A, size, 0x0000, "WRITE_CMD", log, on_log)
-    _check_ack(resp, "WRITE_CMD", 0x01)
+    try:
+        emit("open", 25, f"Otvaram {remote_path}...")
+        resp = _ctrl(dev, 0x09, 0x0001, len(path_bytes), "OPEN", log, on_log)
+        _check_ack(resp, "OPEN", 0x01)
+        session_opened = True
+        _bulk_out(dev, padded_path, "OPEN_PATH", log, on_log)
+        _poll_ready(
+            dev, timeout_s=30.0, log=log, on_log=on_log, on_progress=on_progress,
+            stage="open", pct=32, initial_delay_s=poll_d, poll_interval_s=poll_i,
+        )
 
-    def chunk_cb(done: int, total: int) -> None:
-        p = 40 + int(30 * (done / max(1, total)))
-        emit("write", p, f"Šaljem podatke ({done:,} / {total:,} B)...")
+        emit("write", 40, f"Šaljem fajl ({size:,} B)...")
+        resp = _ctrl(dev, 0x0A, size, 0x0000, "WRITE_CMD", log, on_log)
+        _check_ack(resp, "WRITE_CMD", 0x01)
 
-    _bulk_out(dev, padded_file, "FILE_DATA", log, on_log, on_chunk=chunk_cb)
-    emit("wait", 75, "Čekam da mašina upiše dizajn...")
-    _poll_ready(dev, timeout_s=60.0, log=log, on_log=on_log, on_progress=on_progress, stage="wait", pct=80)
+        def chunk_cb(done: int, total: int) -> None:
+            p = 40 + int(30 * (done / max(1, total)))
+            emit("write", p, f"Šaljem podatke ({done:,} / {total:,} B)...")
 
-    _ctrl(dev, 0x15, 0x0000, 0x0000, "STATUS_MID", log, on_log)
+        _bulk_out(dev, padded_file, "FILE_DATA", log, on_log, on_chunk=chunk_cb)
+        emit("wait", 75, "Čekam da mašina upiše dizajn...")
+        _poll_ready(
+            dev, timeout_s=60.0, log=log, on_log=on_log, on_progress=on_progress,
+            stage="wait", pct=80, initial_delay_s=poll_d, poll_interval_s=poll_i,
+        )
 
-    emit("commit", 86, "Potvrđujem fajl na mašini...")
-    resp = _ctrl(dev, 0x0D, 0x0001, len(path_bytes), "COMMIT", log, on_log)
-    _check_ack(resp, "COMMIT", 0x01)
-    _bulk_out(dev, padded_path, "COMMIT_PATH", log, on_log)
-    _poll_ready(dev, timeout_s=30.0, log=log, on_log=on_log, on_progress=on_progress, stage="commit", pct=91)
+        _ctrl(dev, 0x15, 0x0000, 0x0000, "STATUS_MID", log, on_log)
 
-    emit("close", 95, "Zatvaram sesiju...")
-    resp = _ctrl(dev, 0x10, 0x0000, 0x0000, "CLOSE", log, on_log)
-    _check_ack(resp, "CLOSE", 0x01)
-    _poll_ready(dev, timeout_s=30.0, log=log, on_log=on_log, on_progress=on_progress, stage="close", pct=97)
-    _ctrl(dev, 0x15, 0x0000, 0x0000, "STATUS_END", log, on_log)
+        emit("commit", 86, "Potvrđujem fajl na mašini...")
+        resp = _ctrl(dev, 0x0D, 0x0001, len(path_bytes), "COMMIT", log, on_log)
+        _check_ack(resp, "COMMIT", 0x01)
+        _bulk_out(dev, padded_path, "COMMIT_PATH", log, on_log)
+        _poll_ready(
+            dev, timeout_s=30.0, log=log, on_log=on_log, on_progress=on_progress,
+            stage="commit", pct=91, initial_delay_s=poll_d, poll_interval_s=poll_i,
+        )
+
+        emit("close", 95, "Zatvaram sesiju...")
+        resp = _ctrl(dev, 0x10, 0x0000, 0x0000, "CLOSE", log, on_log)
+        _check_ack(resp, "CLOSE", 0x01)
+        session_opened = False
+        _poll_ready(
+            dev, timeout_s=30.0, log=log, on_log=on_log, on_progress=on_progress,
+            stage="close", pct=97, initial_delay_s=poll_d, poll_interval_s=poll_i,
+        )
+        _ctrl(dev, 0x15, 0x0000, 0x0000, "STATUS_END", log, on_log)
+    except Exception:
+        if session_opened and not is_dry:
+            try:
+                _emit_log("[CLEANUP] Pokušavam zatvaranje sesije (0x10) posle greške...", log, on_log)
+                _ctrl(dev, 0x10, 0x0000, 0x0000, "CLOSE_ERR", log, on_log)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
     emit("done", 100, f"Uspešno poslato: {remote_path}")
     return {
